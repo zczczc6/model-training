@@ -1,0 +1,162 @@
+# -*- coding: utf-8 -*-
+from pathlib import Path
+import pandas as pd
+import numpy as np
+
+# ========= 路径 =========
+DATA_DIR = Path(r"C:\Users\张超\Desktop\服务外包\数据集及类型")
+
+FILE_CLUSTER_RESULT = DATA_DIR / "学生_学期主表_v1_kprototypes聚类结果.xlsx"
+FILE_CLUSTER_STATS = DATA_DIR / "学生_学期主表_v1_kprototypes簇统计.xlsx"
+
+OUTPUT_FILE = DATA_DIR / "学生_学期主表_v1_kprototypes簇解释版.xlsx"
+
+
+def classify_relative(cluster_mean, overall_mean, tol=0.10):
+    """
+    相对全体均值判断：
+    - 高：高于全体均值 10% 以上
+    - 低：低于全体均值 10% 以上
+    - 接近：在 ±10% 内
+    """
+    if pd.isna(cluster_mean) or pd.isna(overall_mean):
+        return "未知"
+
+    if overall_mean == 0:
+        if cluster_mean == 0:
+            return "接近"
+        return "高"
+
+    ratio = (cluster_mean - overall_mean) / abs(overall_mean)
+
+    if ratio >= tol:
+        return "高"
+    elif ratio <= -tol:
+        return "低"
+    else:
+        return "接近"
+
+
+def build_summary_text(row, key_cols):
+    """
+    挑几个关键数值字段生成一句简短总结
+    """
+    parts = []
+    for col in key_cols:
+        rel_col = f"{col}_相对全体"
+        if rel_col in row and pd.notna(row[rel_col]):
+            parts.append(f"{col}{row[rel_col]}")
+    return "；".join(parts)
+
+
+def main():
+    print("开始整理 cluster 解释表...")
+
+    if not FILE_CLUSTER_RESULT.exists():
+        raise FileNotFoundError(f"找不到文件：{FILE_CLUSTER_RESULT}")
+    if not FILE_CLUSTER_STATS.exists():
+        raise FileNotFoundError(f"找不到文件：{FILE_CLUSTER_STATS}")
+
+    # 读取文件
+    result_df = pd.read_excel(FILE_CLUSTER_RESULT, engine="openpyxl")
+    stats_df = pd.read_excel(FILE_CLUSTER_STATS, engine="openpyxl")
+
+    print(f"聚类结果行数：{len(result_df)}")
+    print(f"簇统计行数：{len(stats_df)}")
+
+    # ========= 识别列 =========
+    # 类别众数列：类似 "性别_众数"
+    mode_cols = [c for c in stats_df.columns if c.endswith("_众数")]
+
+    # 数值均值列：类似 "平均课程成绩_建模版_均值"
+    mean_cols = [c for c in stats_df.columns if c.endswith("_均值")]
+
+    # 全体均值从聚类结果文件里算
+    # 去掉 cluster 列和明显非训练列
+    candidate_numeric_cols = [
+        c for c in result_df.columns
+        if c not in ["cluster", "学号"]
+        and pd.api.types.is_numeric_dtype(result_df[c])
+    ]
+
+    overall_mean_map = {}
+    for c in candidate_numeric_cols:
+        overall_mean_map[c] = pd.to_numeric(result_df[c], errors="coerce").mean()
+
+    print("\n===== 全体均值（部分） =====")
+    for c in candidate_numeric_cols[:10]:
+        print(f"{c}: {overall_mean_map[c]:.4f}")
+
+    # ========= 生成解释表 =========
+    explain_df = stats_df.copy()
+
+    # 对每个“xxx_均值”生成 “xxx_相对全体”
+    for mean_col in mean_cols:
+        base_col = mean_col[:-3]  # 去掉 "_均值"
+        if base_col in overall_mean_map:
+            explain_df[f"{base_col}_相对全体"] = explain_df[mean_col].apply(
+                lambda x: classify_relative(x, overall_mean_map[base_col])
+            )
+        else:
+            explain_df[f"{base_col}_相对全体"] = "未知"
+
+    # 生成简短总结
+    key_summary_cols = [
+        "选课门数",
+        "重修课程数_按学期",
+        "上网记录条数",
+        "学期上网累计时长",
+        "综合测评总成绩_建模版",
+        "成绩记录数",
+        "平均课程成绩_建模版",
+        "总学分",
+        "挂科门数",
+        "挂科率",
+        "学业风险粗指标",
+    ]
+
+    explain_df["简短总结"] = explain_df.apply(
+        lambda row: build_summary_text(row, key_summary_cols),
+        axis=1
+    )
+
+    # ========= 调整列顺序 =========
+    front_cols = ["cluster", "样本量"]
+    ordered_cols = []
+
+    for c in front_cols:
+        if c in explain_df.columns:
+            ordered_cols.append(c)
+
+    # 先放类别众数
+    ordered_cols += mode_cols
+
+    # 再放关键均值 + 相对全体
+    for base_col in key_summary_cols:
+        mean_col = f"{base_col}_均值"
+        rel_col = f"{base_col}_相对全体"
+        if mean_col in explain_df.columns:
+            ordered_cols.append(mean_col)
+        if rel_col in explain_df.columns:
+            ordered_cols.append(rel_col)
+
+    # 最后放总结
+    if "简短总结" in explain_df.columns:
+        ordered_cols.append("简短总结")
+
+    # 剩余列补上
+    remaining_cols = [c for c in explain_df.columns if c not in ordered_cols]
+    explain_df = explain_df[ordered_cols + remaining_cols]
+
+    # ========= 输出 =========
+    explain_df.to_excel(OUTPUT_FILE, index=False)
+
+    print("\n===== 结果预览 =====")
+    preview_cols = [c for c in explain_df.columns[:20]]
+    print(explain_df[preview_cols].head(10))
+
+    print("\n输出完成：", OUTPUT_FILE)
+
+
+if __name__ == "__main__":
+    main()
